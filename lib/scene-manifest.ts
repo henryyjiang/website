@@ -14,7 +14,7 @@
 import type { BandId } from '../components/scene/bands.ts'
 
 /** Current manifest format. Bumped if the shape changes incompatibly. */
-export const MANIFEST_VERSION = 1
+export const MANIFEST_VERSION = 2
 
 export type ManifestRect = { x: number; y: number; width: number; height: number }
 
@@ -135,29 +135,19 @@ export type ManifestObject = ManifestImage & {
   glow: ManifestImage
 }
 
-export type ManifestCharacterFrame = {
-  /** Index into `sheets`. */
-  sheet: number
-  /** Where this frame sits on its sheet, in sheet pixels. */
-  x: number
-  y: number
-  width: number
-  height: number
-  /** Offset of the trimmed content within the original untrimmed frame. */
-  offsetX: number
-  offsetY: number
-}
-
+/**
+ * The character animation: one looping MP4, colour on top and alpha below as grey.
+ *
+ * H.264 has no alpha channel, so the alpha travels as a second picture in the same
+ * frame and the scene recombines the two (components/scene/CharacterVideo.tsx).
+ */
 export type ManifestCharacter = {
-  fps: number
-  /** Where the character's feet sit, in scene coordinates. */
-  anchor: { x: number; y: number }
-  scale: number
-  /** Untrimmed frame size, so trim offsets can be reapplied. */
-  frameWidth: number
-  frameHeight: number
-  sheets: ManifestImage[]
-  frames: ManifestCharacterFrame[]
+  src: string
+  /**
+   * Where the video lands, in scene coordinates. The frames are drawn on the full
+   * canvas and cropped to their content at import, so this is that crop.
+   */
+  rect: ManifestRect
 }
 
 export type SceneManifest = {

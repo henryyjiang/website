@@ -4,8 +4,8 @@
  * This is the script that makes art a drop-in operation rather than a code change.
  * It reads the inbox, derives each layer's parallax band from its folder and its
  * draw order from its filename prefix, optimises everything to WebP with a PNG
- * fallback, measures alpha masks for hit testing, packs the character animation into
- * an atlas, and writes a manifest the renderer reads.
+ * fallback, measures alpha masks for hit testing, encodes the character animation as
+ * a video, and writes a manifest the renderer reads.
  *
  * Nothing in `app/` or `components/` needs to change when art changes. That is the
  * whole point: see art/README.md for the conventions this enforces.
@@ -45,7 +45,6 @@ import {
 } from '../lib/scene-manifest.ts'
 import { CARD_FRAME, SCENE_H, SCENE_W } from '../lib/scene-space.ts'
 import { DEFAULT_PALETTE, HEADLINE_COLOURS, PALETTES } from '../lib/theme.ts'
-import { packFrames } from './lib/pack.ts'
 
 // --- configuration --------------------------------------------------------------
 
@@ -78,7 +77,7 @@ const ICON_OUTPUTS = [
   { file: 'apple-icon.png', size: 180 },
 ] as const
 
-/** Generated scene tree: layers, objects, glow, the character atlas, the manifest. */
+/** Generated scene tree: layers, objects, glow, the character video, the manifest. */
 const SCENE_OUT = 'scene'
 
 /**
@@ -422,7 +421,12 @@ async function listImages(dir: string): Promise<string[]> {
   if (!existsSync(dir)) return []
   const entries = await readdir(dir, { withFileTypes: true })
   return entries
-    .filter((e) => e.isFile() && IMAGE_EXT.has(extname(e.name).toLowerCase()))
+    .filter(
+      (e) =>
+        // Dotfiles include the `._name.png` metadata a Mac writes beside every file
+        // on a non-Mac disk, which would otherwise be read as an image.
+        e.isFile() && !e.name.startsWith('.') && IMAGE_EXT.has(extname(e.name).toLowerCase()),
+    )
     .map((e) => e.name)
     .sort()
 }
@@ -435,7 +439,7 @@ async function listMedia(dir: string, videos: boolean): Promise<string[]> {
   return entries
     .filter((e) => {
       const ext = extname(e.name).toLowerCase()
-      return e.isFile() && (IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext))
+      return e.isFile() && !e.name.startsWith('.') && (IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext))
     })
     .map((e) => e.name)
     .sort()
@@ -1578,44 +1582,36 @@ async function importVideo({
 
 // --- character ------------------------------------------------------------------
 
-type CharacterMeta = { fps: number; anchor: { x: number; y: number }; scale: number }
+/** Budget from docs/ANIMATION.md, measured on the MP4. Warns, never fails. */
+const CHARACTER_BUDGET_BYTES = 1.5 * 1024 * 1024
 
 /**
- * Find `meta.json`, wherever it was dropped.
- *
- * Searched in order of specificity. `sourceDir` matters separately from `frameDir`
- * because the video path extracts frames to a temporary directory, so a meta.json
- * sitting next to the video would otherwise never be found and the author's fps
- * would be silently replaced by the default.
+ * Quality for the character video, lower being better. Lower than the art pieces'
+ * 24 because half of every frame is the alpha mask, and compression noise in a mask
+ * shows as shimmer around every line rather than as softness.
  */
-async function readCharacterMeta(frameDir: string, sourceDir: string): Promise<CharacterMeta> {
-  const defaults: CharacterMeta = {
-    fps: 24,
-    anchor: { x: SCENE_W / 2, y: SCENE_H * 0.78 },
-    scale: 1,
-  }
+const CHARACTER_CRF = 20
 
-  const candidates = [
-    join(frameDir, 'meta.json'),
-    join(sourceDir, 'meta.json'),
-    join(ART_DIR, 'character', 'meta.json'),
-  ]
+/** Video formats accepted in `art/character/video/`. They must carry real alpha. */
+const CHARACTER_VIDEO_EXT = new Set(['.mp4', '.webm', '.mov'])
 
-  for (const candidate of candidates) {
+/**
+ * The fps the frames were animated at, from `meta.json` wherever it was dropped.
+ *
+ * Read for video input too, because the video path extracts frames before encoding
+ * and the extracted frames carry no timing of their own.
+ */
+async function readCharacterFps(sourceDir: string): Promise<number> {
+  for (const candidate of [join(sourceDir, 'meta.json'), join(ART_DIR, 'character', 'meta.json')]) {
     if (!existsSync(candidate)) continue
     try {
-      const parsed = JSON.parse(await readFile(candidate, 'utf8')) as Partial<CharacterMeta>
-      return {
-        fps: parsed.fps ?? defaults.fps,
-        anchor: parsed.anchor ?? defaults.anchor,
-        scale: parsed.scale ?? defaults.scale,
-      }
+      const parsed = JSON.parse(await readFile(candidate, 'utf8')) as { fps?: number }
+      return parsed.fps ?? 24
     } catch {
-      warn(`${candidate} is not valid JSON; using defaults.`)
+      warn(`${candidate} is not valid JSON; assuming 24 fps.`)
     }
   }
-
-  return defaults
+  return 24
 }
 
 /** Numeric-aware sort, so frame 2 precedes frame 10 whatever the padding. */
@@ -1627,156 +1623,254 @@ function sortFrames(files: string[]): string[] {
   return [...files].sort((a, b) => keyOf(a) - keyOf(b) || a.localeCompare(b))
 }
 
-/** Extract frames from a video into PNGs. Treated as a sequence from there on. */
+/**
+ * Extract frames from a video into PNGs. Treated as a sequence from there on.
+ *
+ * WebM names its decoder because ffmpeg's built-in VP9 decoder drops the alpha
+ * channel without a word, and a character with no alpha is a box over the room.
+ */
 function extractVideoFrames(file: string, outDir: string): void {
+  const decoder = extname(file).toLowerCase() === '.webm' ? ['-c:v', 'libvpx-vp9'] : []
   execFileSync(
     'ffmpeg',
-    ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, join(outDir, 'frame_%05d.png')],
+    ['-hide_banner', '-loglevel', 'error', '-y', ...decoder, '-i', file, join(outDir, 'frame_%05d.png')],
     { stdio: 'inherit' },
   )
 }
 
+/** The box around every pixel of a frame that is not fully transparent, or null. */
+async function alphaBounds(
+  file: string,
+): Promise<{ width: number; height: number; box: { l: number; t: number; r: number; b: number } | null }> {
+  const { data, info } = await sharp(file)
+    .ensureAlpha()
+    .extractChannel(3)
+    .raw({ depth: 'uchar' })
+    .toBuffer({ resolveWithObject: true })
+
+  let l = info.width
+  let t = info.height
+  let r = -1
+  let b = -1
+  for (let y = 0; y < info.height; y++) {
+    const row = y * info.width
+    for (let x = 0; x < info.width; x++) {
+      if (data[row + x] === 0) continue
+      if (x < l) l = x
+      if (x > r) r = x
+      if (y < t) t = y
+      if (y > b) b = y
+    }
+  }
+  return { width: info.width, height: info.height, box: r < 0 ? null : { l, t, r, b } }
+}
+
+/**
+ * The character: whatever was dropped in, out as one MP4 the scene plays on a loop.
+ *
+ * **Frames are drawn on the full canvas**, the same framing as every scene layer, so
+ * where Henry put the character over the room is where it lands. Any 16:9 size works;
+ * it is scaled to the canvas.
+ *
+ * **The MP4 is stacked: colour on top, alpha below as grey.** H.264 has no alpha
+ * channel, and the formats that do are each played by only some browsers — VP9 alpha
+ * not by Safari, HEVC alpha only by Safari and only encodable on a Mac. A stacked
+ * H.264 plays everywhere, and the scene recombines the halves in a shader
+ * (`components/scene/CharacterVideo.tsx`). It replaced a packed atlas on 2026-12-06:
+ * Henry's first animation crosses the room, so every frame spanned it, and 87 of them
+ * needed at least 28 full-size sheets against a 1.5 MB budget. A video's cost tracks
+ * what moves rather than how far apart it is.
+ *
+ * **Cropped to the union of every frame's content** first, so the empty sky above
+ * the room is never decoded, uploaded or sampled. The crop is recorded in scene units
+ * and the renderer places the video there; the alpha is what decides the crop, so
+ * moving the character in the art moves it on the site without a number changing.
+ */
 async function importCharacter(tmpDir: string): Promise<SceneManifest['character']> {
   const base = join(ART_DIR, 'character')
-
   const sequenceDir = join(base, 'sequence')
   const videoDir = join(base, 'video')
-  const atlasDir = join(base, 'atlas')
 
-  // Pre-packed: pass it through untouched.
-  const atlasFiles = await listImages(atlasDir)
-  if (atlasFiles.length > 0) {
-    warn(
-      'art/character/atlas/ holds a pre-packed sheet. Passing sheets through is not ' +
-        'implemented yet (Phase 5) — drop a sequence or a video instead, or wire up ' +
-        'the manifest by hand.',
-    )
-    return null
-  }
-
-  let frameFiles: string[] = []
-  let frameDir = sequenceDir
   let sourceDir = sequenceDir
+  let frames = sortFrames(await listImages(sequenceDir)).map((file) => join(sequenceDir, file))
 
-  const sequenceFiles = await listImages(sequenceDir)
-  if (sequenceFiles.length > 0) {
-    frameFiles = sortFrames(sequenceFiles)
-  } else {
+  if (frames.length === 0) {
     const videos = existsSync(videoDir)
-      ? (await readdir(videoDir)).filter((f) => /\.(mp4|webm|mov)$/i.test(f))
+      ? (await readdir(videoDir)).filter(
+          (f) => !f.startsWith('.') && CHARACTER_VIDEO_EXT.has(extname(f).toLowerCase()),
+        )
       : []
-
     if (videos.length === 0) return null
-
     if (videos.length > 1) {
       warn(`art/character/video/ holds ${videos.length} videos; using ${videos[0]}.`)
     }
 
     sourceDir = videoDir
-    frameDir = join(tmpDir, 'video-frames')
-    await mkdir(frameDir, { recursive: true })
+    const extracted = join(tmpDir, 'character-source')
+    await mkdir(extracted, { recursive: true })
     log(`  extracting frames from ${videos[0]}`)
-    extractVideoFrames(join(videoDir, videos[0]!), frameDir)
-    frameFiles = sortFrames(await listImages(frameDir))
-
-    if (frameFiles.length === 0) {
+    try {
+      extractVideoFrames(join(videoDir, videos[0]!), extracted)
+    } catch (error) {
+      warn(`Could not read art/character/video/${videos[0]} (${String(error)}). No character.`)
+      return null
+    }
+    frames = sortFrames(await listImages(extracted)).map((file) => join(extracted, file))
+    if (frames.length === 0) {
       warn(`ffmpeg produced no frames from ${videos[0]}.`)
       return null
     }
   }
 
-  const meta = await readCharacterMeta(frameDir, sourceDir)
+  const fps = await readCharacterFps(sourceDir)
 
-  // Trim each frame to its content. Character frames are mostly empty space, and
-  // trimming often halves the sheet count (docs/ANIMATION.md).
-  const trimmed = await Promise.all(
-    frameFiles.map(async (file, index) => {
-      const buffer = await readFile(join(frameDir, file))
-      const base = sharp(buffer).ensureAlpha()
-      const full = await base.metadata()
+  // --- the crop: every frame's content, unioned ------------------------------------
+  const measured = await Promise.all(frames.map(alphaBounds))
+  const { width: frameW, height: frameH } = measured[0]!
 
-      const { data, info } = await base
-        .trim({ threshold: 1 })
-        .raw()
-        .toBuffer({ resolveWithObject: true })
+  if (measured.some((m) => m.width !== frameW || m.height !== frameH)) {
+    warn('art/character/ frames are not all the same size. No character.')
+    return null
+  }
 
-      return {
-        index,
-        data,
-        width: info.width,
-        height: info.height,
-        channels: info.channels,
-        offsetX: -(info.trimOffsetLeft ?? 0),
-        offsetY: -(info.trimOffsetTop ?? 0),
-        fullWidth: full.width ?? info.width,
-        fullHeight: full.height ?? info.height,
-      }
-    }),
-  )
+  let l = frameW
+  let t = frameH
+  let r = -1
+  let b = -1
+  for (const { box } of measured) {
+    if (!box) continue
+    l = Math.min(l, box.l)
+    t = Math.min(t, box.t)
+    r = Math.max(r, box.r)
+    b = Math.max(b, box.b)
+  }
+  if (r < 0) {
+    warn('art/character/ frames are fully transparent. Was the background exported as alpha?')
+    return null
+  }
 
-  const packed = packFrames(trimmed.map((f) => ({ index: f.index, width: f.width, height: f.height })))
-
-  // Composite each sheet from its frames.
-  const sheets: SceneManifest['character'] extends null ? never : NonNullable<SceneManifest['character']>['sheets'] =
-    []
-
-  for (let sheetIndex = 0; sheetIndex < packed.sheets.length; sheetIndex++) {
-    const size = packed.sheets[sheetIndex]!
-    const members = packed.frames.filter((f) => f.sheet === sheetIndex)
-
-    const composite = await sharp({
-      create: {
-        width: size.width,
-        height: size.height,
-        channels: 4,
-        background: { r: 0, g: 0, b: 0, alpha: 0 },
-      },
-    })
-      .composite(
-        members.map((frame) => {
-          const source = trimmed[frame.index]!
-          return {
-            input: source.data,
-            raw: { width: source.width, height: source.height, channels: source.channels },
-            left: frame.x,
-            top: frame.y,
-          }
-        }),
-      )
-      .png()
-      .toBuffer()
-
-    const written = await writeImagePair(composite, `${SCENE_OUT}/character`, `sheet-${sheetIndex}`)
-    sheets.push(stripBytes(written))
-    log(
-      `  sheet  ${sheetIndex}  ${size.width}x${size.height}  ` +
-        `${members.length} frames  (${kb(written.bytes)})`,
+  // A character exported on a flat background measures as the whole frame. Not an
+  // error — a full-frame character is possible — but it is the likelier explanation.
+  if (l === 0 && t === 0 && r === frameW - 1 && b === frameH - 1) {
+    warn(
+      'art/character/ frames have content in every corner. If they have a background, ' +
+        'it will cover the room: export with transparency (art/character/README.md).',
     )
   }
 
-  const first = trimmed[0]!
+  // Scene units per source pixel. The frame is the canvas, so width decides it.
+  const toScene = SCENE_W / frameW
+  if (Math.abs(frameH * toScene - SCENE_H) > 1) {
+    warn(
+      `art/character/ frames are ${frameW}x${frameH}, not 16:9. They are scaled to the ` +
+        "canvas's width and will not line up with the room vertically.",
+    )
+  }
 
-  log(`  character: ${trimmed.length} frames @ ${meta.fps}fps across ${sheets.length} sheet(s)`)
+  // Even edges, because the video is 4:2:0 and an odd size cannot be encoded.
+  const even = (n: number) => n - (n % 2)
+  const upEven = (n: number) => n + (n % 2)
+  const cropX = even(l)
+  const cropY = even(t)
+  const cropW = Math.min(frameW - cropX, upEven(r + 1 - cropX))
+  const cropH = Math.min(frameH - cropY, upEven(b + 1 - cropY))
 
+  // Never above the canvas's own resolution, and never upscaled.
+  const outScale = Math.min(1, toScene)
+  const outW = even(Math.round(cropW * outScale))
+  const outH = even(Math.round(cropH * outScale))
+
+  // --- frames out, cropped and sized ------------------------------------------------
+  // In sharp rather than in ffmpeg's filter graph because sharp premultiplies before
+  // resampling, so a soft edge keeps its colour instead of picking up the black of
+  // the transparent pixels beside it.
+  const prepared = join(tmpDir, 'character-frames')
+  await mkdir(prepared, { recursive: true })
+  await Promise.all(
+    frames.map((file, index) =>
+      sharp(file)
+        .ensureAlpha()
+        .extract({ left: cropX, top: cropY, width: cropW, height: cropH })
+        .resize(outW, outH, { kernel: 'lanczos3' })
+        .png({ compressionLevel: 1 })
+        .toFile(join(prepared, `frame_${String(index + 1).padStart(5, '0')}.png`)),
+    ),
+  )
+
+  // --- encode -------------------------------------------------------------------------
+  const outDir = join(OUT_DIR, 'character')
+  await mkdir(outDir, { recursive: true })
+  const output = join(outDir, 'character.mp4')
+
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-framerate',
+        String(fps),
+        '-start_number',
+        '1',
+        '-i',
+        join(prepared, 'frame_%05d.png'),
+        '-filter_complex',
+        '[0:v]format=rgba,split[c][a];' +
+          '[c]format=rgb24[colour];' +
+          '[a]alphaextract,format=rgb24[mask];' +
+          '[colour][mask]vstack=inputs=2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[out]',
+        '-map',
+        '[out]',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'slow',
+        '-tune',
+        'animation',
+        '-crf',
+        String(CHARACTER_CRF),
+        '-colorspace',
+        'bt709',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-movflags',
+        '+faststart',
+        '-an',
+        output,
+      ],
+      { stdio: 'inherit' },
+    )
+  } catch (error) {
+    warn(`Could not encode the character (${String(error)}). ffmpeg is required. No character.`)
+    return null
+  }
+
+  const bytes = (await stat(output)).size
+  if (bytes > CHARACTER_BUDGET_BYTES) {
+    warn(
+      `The character is ${kb(bytes)} as MP4, over the ${kb(CHARACTER_BUDGET_BYTES)} budget ` +
+        'in docs/ANIMATION.md.',
+    )
+  }
+
+  log(
+    `  character: ${frames.length} frames @ ${fps}fps, ${outW}x${outH} (${outW}x${outH * 2} stacked) ` +
+      `(${kb(bytes)})`,
+  )
+
+  const round = (n: number) => Math.round(n * 100) / 100
   return {
-    fps: meta.fps,
-    anchor: meta.anchor,
-    scale: meta.scale,
-    frameWidth: first.fullWidth,
-    frameHeight: first.fullHeight,
-    sheets,
-    frames: packed.frames.map((frame) => {
-      const source = trimmed[frame.index]!
-      return {
-        sheet: frame.sheet,
-        x: frame.x,
-        y: frame.y,
-        width: frame.width,
-        height: frame.height,
-        offsetX: source.offsetX,
-        offsetY: source.offsetY,
-      }
-    }),
+    src: `/${SCENE_OUT}/character/character.mp4`,
+    rect: {
+      x: round(cropX * toScene),
+      y: round(cropY * toScene),
+      width: round(cropW * toScene),
+      height: round(cropH * toScene),
+    },
   }
 }
 
@@ -1995,7 +2089,7 @@ async function main(): Promise<void> {
   log(
     `Wrote ${layers.length} layer(s), ${objects.length} object(s), ` +
       `${imageCount} content image(s), ` +
-      `${character ? `${character.frames.length} character frame(s)` : 'no character'}.`,
+      `${character ? 'a character' : 'no character'}.`,
   )
 
   if (warnings.length > 0) {

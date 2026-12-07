@@ -10,7 +10,7 @@ and the overlays must be real DOM, so they cannot live inside the canvas.
 
 Everything in the scene is authored against a **fixed design canvas** — `2560 × 1440` — regardless
 of the viewport. Layer art is exported at that size (or a multiple of it), hotspots are defined as
-rectangles in it, and the character's anchor is a point in it.
+rectangles in it, and the character's video is placed by a rectangle in it.
 
 `lib/scene-space.ts` owns the only mapping from scene space to screen space:
 
@@ -200,7 +200,7 @@ still fully navigable — panning is decoration, never the only way to reach any
 └──────────────────────────────────────────────────────┘
 ```
 
-**Pixi owns:** the canvas, layer sprites, the camera transform, the character sprite, hover glow,
+**Pixi owns:** the canvas, layer sprites, the camera transform, the character video, hover glow,
 the billboard carousel and its perspective mesh, the ticker.
 
 **React owns:** the three overlay panels, routing, focusable navigation, all text content, and the

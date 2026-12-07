@@ -245,5 +245,5 @@ is still a collision and still warns.
 
 ## `character/`
 
-See `art/character/README.md`. Short version: drop a frame sequence, a video, or a pre-packed atlas,
-whichever your software exports most easily, and the build sorts it out.
+See `art/character/README.md`. Short version: drop a transparent PNG sequence drawn on the full
+canvas, plus a `meta.json` with its fps, and the build turns it into a looping video.

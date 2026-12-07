@@ -52,7 +52,7 @@ npm run build        # production build; must pass before any push
 npm run start        # serve the production build locally
 npm run typecheck    # tsc --noEmit
 npm run lint
-npm run art          # import art/ → public/scene/ + public/images/ (optimise, pack atlas, write manifests)
+npm run art          # import art/ → public/scene/ + public/images/ (optimise, encode the character, write manifests)
 ```
 
 ## Layout
@@ -78,7 +78,7 @@ lib/
   anilist.ts          The News tab's watchlist rows. Server-only; off without a username.
 content/              Typed content modules. All copy and project data lives here.
 art/                  ART INBOX. Henry drops exports here; see art/README.md.
-public/scene/         Build output: optimised layers, packed atlases, manifest. Generated.
+public/scene/         Build output: optimised layers, the character video, manifest. Generated.
 public/images/        Build output: the images content/ refers to, + manifest. Generated.
 scripts/import-art.ts Converts art/ → public/scene/ and public/images/. Run via npm run art.
 docs/
@@ -94,7 +94,7 @@ art/background/sky.png     parallax 0.10   (placeholder until Henry draws one)
 art/background/skyline.png parallax 0.30   (city and the skyscraper)
 art/foreground/            parallax 1.00   (the room: walls, window frame, floor)
 art/objects/               desk.png, bed.png — plus billboard.png, which is a shape only
-art/character/             frame sequence, video, or pre-packed atlas
+art/character/             transparent frame sequence or alpha video, full canvas
 art/projects/              one screenshot per project, named after its slug
 art/pieces/                one drawing — or video — per art piece, named after its slug
 art/icon.png               the favicon; one square drawing
@@ -119,8 +119,8 @@ Rules enforced by this layout, all of them read from `art/README.md` rather than
   art and hit areas share one coordinate space by construction.
 
 `npm run art` reads `art/`, writes optimised assets and a manifest to `public/scene/` (the scene) and
-`public/images/` (the content's pictures), and packs the character animation into an atlas
-regardless of which of the three input formats was supplied. The scene fetches its manifest at
+`public/images/` (the content's pictures), and encodes the character animation into one looping video
+whichever of the two input formats was supplied. The scene fetches its manifest at
 runtime and the panels import theirs at build time; neither ever reads `art/`.
 
 **Never read from `art/` in application code**, and never hand-maintain the manifest.
@@ -140,7 +140,7 @@ one object, and it must not require touching a component. Projects carry timesta
 it back. A path typed into a content module is a second source of truth that goes stale silently —
 the eight project screenshots carried over from the old site all 404'd for exactly that reason.
 
-**One source of truth for position.** Every layer, hotspot and character anchor is authored in
+**One source of truth for position.** Every layer, hotspot and the character is authored in
 scene coordinates (a fixed design canvas) and mapped to the screen by `lib/scene-space.ts`. Never
 position a scene element in viewport percentages — that is what made the old hotspots drift out of
 alignment with the art as the window aspect changed.
@@ -155,8 +155,8 @@ target, never in a CSS transition.
 
 **Assets have a budget.** See `docs/ANIMATION.md`. Loose PNG frame sequences are never *shipped or
 committed* — they are what broke the old site and what inflated its git history to 100 MB. A
-sequence dropped into `art/character/sequence/` is a fine *input*; `npm run art` packs it into an
-atlas, and only the atlas is committed.
+sequence dropped into `art/character/sequence/` is a fine *input*; `npm run art` encodes it into an
+MP4, and only the MP4 is committed.
 
 **Respect the user's machine.** Honour `prefers-reduced-motion`, stop the ticker when the tab is
 hidden, cap device pixel ratio, and degrade to a static composite where WebGL is unavailable.
@@ -185,8 +185,10 @@ than a breakage.
 Work proceeds in the order in `docs/ROADMAP.md`. The rough-layout phase is **done** and the real
 scene art landed on 2026-10-20, so the seams it was built for are now being used: glow, the billboard
 carousel and the theme all hang off the manifest rather than off components. The character
-animation is still outstanding and was **not a ship blocker**: Phase 9 went live without Phase 8 on
-2026-10-21, at `henryjiang.vercel.app`. (This sentence used to number those two phases 10 and 9,
+animation was **not a ship blocker**: Phase 9 went live without Phase 8 on 2026-10-21, at
+`henryjiang.vercel.app`, and the character landed on 2026-12-06 — as a looping stacked-alpha video
+rather than the packed atlas first built for it (`docs/ANIMATION.md` § How character animation ships
+now). (This sentence used to number those two phases 10 and 9,
 which matched nothing in `docs/ROADMAP.md` — the launch is Phase 9 and the character is Phase 8.)
 
 **The visual direction is settled: cyberpunk, in the register of Cyberpunk 2077's loading screen**,

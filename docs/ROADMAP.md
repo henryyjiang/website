@@ -301,7 +301,13 @@ Coding row and open the right Art piece, and no filler entry is left in `content
 
 ---
 
-## Phase 8 — Character animation
+## Phase 8 — Character animation *(landed — 2026-12-06)*
+
+**Landed as a video, not the atlas below.** Henry's first animation — 87 frames at 12 fps, the
+character at the desk and drifting across the room — could not fit the atlas: every frame spanned
+the room. It ships as one stacked-alpha H.264 loop, 548 KB, cropped to its content and placed by
+the manifest (`docs/ANIMATION.md` § How character animation ships now). The placeholder work
+below still holds: the character is still not a hit candidate and still draws over the room.
 
 **Explicitly not a ship blocker.** Henry has yet to animate, and the site goes live without it; the
 character arrives as a drop-in afterwards. The runtime half is already built and verified against a

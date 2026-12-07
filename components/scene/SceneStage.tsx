@@ -18,6 +18,7 @@ import { getSceneState, setHovered, type HotspotId } from '@/lib/store'
 import { BANDS_IN_DRAW_ORDER, type Band, type BandId } from './bands'
 import { BillboardSurface, type BillboardSurfaceState } from './BillboardSurface'
 import { CameraRig } from './camera'
+import { CharacterVideo } from './CharacterVideo'
 import { glowSpecFor, GLOW_SPRING, HotspotGlow } from './glow'
 import { hitTest, inHitOrder, type HitTestable } from './hit-test'
 import { HOTSPOTS } from './hotspots'
@@ -60,7 +61,7 @@ const FILTER_AREA = new Rectangle(-SCENE_W, -SCENE_H, SCENE_W * 3, SCENE_H * 3)
 let MOUNT_SEQUENCE = 0
 
 /**
- * The band the character stands in, and where its own art is anchored.
+ * The band the character plays in.
  *
  * The room, because the character is in the room: it has to travel with the floor
  * it stands on, or it slides across it as the camera pans. This is the same kind of
@@ -87,9 +88,6 @@ let MOUNT_SEQUENCE = 0
  * decision rather than a free one.
  */
 const CHARACTER_BAND: BandId = 'room'
-
-/** Feet at the anchor point: centred horizontally, bottom-aligned vertically. */
-const CHARACTER_ANCHOR = { x: 0.5, y: 1 } as const
 
 /**
  * How far a press may travel and still count as a tap, in CSS pixels of total
@@ -201,10 +199,6 @@ export function SceneStage({ assets }: { assets: SceneAssets }) {
   // effect below runs. Kept separate from the glow objects for exactly that reason.
   const objectSprites = useRef(new Map<HotspotId, Sprite | null>())
   const glowSprites = useRef(new Map<HotspotId, Sprite | null>())
-
-  // The character is one sprite whose texture changes, not a sprite per frame.
-  const characterRef = useRef<Sprite | null>(null)
-  const characterClock = useRef(0)
 
   // Null until the first frame, so the first tick always frames the scene.
   const wasNarrow = useRef<boolean | null>(null)
@@ -468,28 +462,6 @@ export function SceneStage({ assets }: { assets: SceneAssets }) {
 
       setHovered(hovered)
 
-      // --- character --------------------------------------------------------
-      // The texture is swapped straight on the sprite, like every other per-frame
-      // value here: routing a frame index through React state would re-render the
-      // scene tree twenty-four times a second to change one pointer.
-      const character = assets.character
-      const characterSprite = characterRef.current
-
-      if (character && characterSprite) {
-        if (reducedMotion) {
-          characterSprite.texture = character.frames[0]!
-        } else {
-          // Clamped, so a frame that took unusually long — a slow first paint, a
-          // ticker resuming — advances the loop by one step rather than by however
-          // much wall-clock went past. The ticker is stopped while the tab is
-          // hidden, so there is no backlog to catch up on by design.
-          characterClock.current += Math.min(dt, 1 / character.fps)
-          const index =
-            Math.floor(characterClock.current * character.fps) % character.frames.length
-          characterSprite.texture = character.frames[index]!
-        }
-      }
-
       // Exponential damping, same as the camera, so the glow cannot pop.
       const t = 1 - Math.exp(-GLOW_SPRING * Math.min(0.1, dt))
 
@@ -525,7 +497,7 @@ export function SceneStage({ assets }: { assets: SceneAssets }) {
         // motion got a glitch that was merely shorter. Found by audit on
         // 2026-10-21, having been invisible in review because `reducedMotion` was
         // in this callback's scope and in its dependency list, and used only by the
-        // character a few lines up.
+        // character's frame stepping, which this callback did at the time.
         //
         // No filter is attached at all: a sine dip and recovery on the root's own
         // alpha moves nothing, costs no render target, and still says the room
@@ -571,7 +543,7 @@ export function SceneStage({ assets }: { assets: SceneAssets }) {
         if (root.alpha !== 1) root.alpha = 1
       }
     },
-    [app, assets.character, hitCandidates, reducedMotion],
+    [app, hitCandidates, reducedMotion],
   )
 
   useTick({ callback: onTick, isEnabled: isInitialised })
@@ -694,16 +666,8 @@ export function SceneStage({ assets }: { assets: SceneAssets }) {
             </pixiContainer>
           ))}
 
-          {band.id === CHARACTER_BAND && assets.character && (
-            <pixiSprite
-              ref={characterRef}
-              label="character"
-              texture={assets.character.frames[0]}
-              x={assets.character.anchor.x}
-              y={assets.character.anchor.y}
-              anchor={CHARACTER_ANCHOR}
-              scale={assets.character.scale}
-            />
+          {band.id === CHARACTER_BAND && assets.manifest.character && (
+            <CharacterVideo spec={assets.manifest.character} reducedMotion={reducedMotion} />
           )}
 
           {band.id === 'skyline' && billboard && (

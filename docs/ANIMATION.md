@@ -32,23 +32,34 @@ in a `<canvas>` 2D context. Put the frames on the GPU as one texture and they st
 
 ## How character animation ships now
 
-**Packed atlas, played by Pixi.** Frames are packed into one or more atlas sheets with a JSON
-manifest, loaded via `Assets.load`, and played by an `AnimatedSprite` driven by Pixi's shared
-`Ticker`.
+**One looping H.264 video, played into Pixi as a texture.** Since 2026-12-06. The video is
+*stacked*: colour on top, the alpha below it as grey, and a shader on the character's mesh puts the
+two back together (`components/scene/CharacterVideo.tsx`). H.264 has no alpha channel, and stacking
+is how it gets one that every browser plays.
 
-The input format is Henry's choice — a PNG sequence, a video with alpha, or a pre-packed sheet, each
-with its own subfolder under `art/character/`. `npm run art` normalises all three to the same atlas,
-so the pipeline below is identical regardless of what was dropped in. Details and constraints per
-format are in `art/character/README.md`.
+The input is Henry's frames — a transparent PNG sequence, or a video with real alpha — drawn on the
+full scene canvas. `npm run art` crops them to the area the animation actually uses, encodes the
+stack, and records the crop in the manifest; the renderer puts the video exactly there, inside the
+room band. Details and the export checklist are in `art/character/README.md`.
 
 What this fixes, point by point:
 
-- One texture upload instead of 173 independent decodes. The frames live in GPU memory as a single
-  resource, and WebGL texture residency is managed by the driver and the Pixi texture GC, not by
-  heuristic eviction of off-screen DOM images.
-- `Assets.load` resolves *after* GPU upload, so "ready" actually means ready — unlike `img.complete`.
-- `AnimatedSprite` advances on `Ticker` deltas, so playback speed is independent of frame rate.
-- Pixi's ticker is stopped on tab hide and started on return, so no catch-up burst is possible.
+- One decoder instead of 173 independent decodes. The browser keeps one media element's worth of
+  state, which it does not discard when the tab is backgrounded the way it discards off-screen
+  decoded images.
+- The mesh is added only once the video has a frame, so "ready" actually means ready — unlike
+  `img.complete`.
+- The video keeps its own time, so playback speed is independent of the scene's frame rate.
+- The video is paused on tab hide and resumed on return, alongside the ticker, so nothing decodes
+  in a hidden tab and no catch-up burst is possible.
+
+**It replaced a packed atlas, which was built first and could not take the real animation.** The
+atlas — every frame trimmed and packed onto 2048-px sheets — was verified against a placeholder ball
+and suited a compact idle loop. Henry's first animation crosses the room: the tablet on one side and
+the chair on the other, so every frame trimmed to nearly the whole room's width, 98 of 173 frames
+were wider than a sheet, and the rest needed at least 28 full sheets against a 1.5 MB budget. The
+same animation is 548 KB as a stacked video. A video's cost tracks what changes between frames,
+not how far apart the moving things are.
 
 ### The character must never swallow a click
 
@@ -74,7 +85,8 @@ and a front piece**, which was the fallback if a single number could not do both
 what is decided in the drawing, which is where it belongs.
 
 The renderer is correspondingly simpler: the character is the last child of the room band, and no
-meta field controls it. `meta.json` stays `{ fps, anchor, scale }`.
+meta field controls it. `meta.json` is `{ fps }`: where the character stands is where it is drawn
+on the canvas, so there is no anchor to set.
 
 The one place "above the whole scene" is not literally true is the `near` band, which draws after
 the room and is currently empty. Art placed there would be deliberately in front of the room plane,
@@ -102,26 +114,28 @@ document.addEventListener('visibilitychange', () => {
 ```
 
 Stopping the ticker rather than letting it free-run is what makes the return to the tab seamless. The
-old code tried to *correct* for elapsed hidden time; the right move is to not accumulate it.
+old code tried to *correct* for elapsed hidden time; the right move is to not accumulate it. The
+character's video listens for the same event and pauses with it (`CharacterVideo.tsx`).
 
-### Atlas constraints
+### Character video constraints
 
-- **Max 2048 × 2048 per sheet.** Universally supported; larger sheets fail on some mobile GPUs.
-- **Multiple sheets are fine.** Pixi handles a multi-sheet atlas as one animation.
-- **Trim transparent padding** during packing and let the manifest carry the offsets. Character
-  frames are mostly empty space, and trimming often halves the sheet count.
-- **Power-of-two dimensions** where convenient, for mipmap and memory friendliness.
-- Keep the animation **short and loopable**. 173 frames at 24 fps is ~7 seconds; most of the life in
-  an idle character comes from 1–3 seconds plus occasional variation, and a shorter loop costs a
-  fraction of the memory.
+- **Never wider than the canvas.** Frames are scaled to 2560 wide at most, the resolution of the
+  scene's own layers, and never upscaled.
+- **Cropped to the union of every frame's content**, so empty sky is never decoded or uploaded. The
+  current animation crops to the bottom 72% of the canvas, 2560 × 1044, stacked to 2560 × 2088.
+- **CRF 20, not the art pieces' 24.** Half of every frame is the mask, and compression noise in a
+  mask shimmers around every line. The shader also lifts the mask's floor by 2%, because H.264
+  returns black as a value or two above zero and that would dim the whole crop rectangle.
+- **Length is not limited.** It loops, and what it costs is what changes between frames.
 
 ### Alternatives considered
 
-**WebM with alpha (VP9).** Tiny files, hardware decoded, trivially loopable. Rejected as the primary
-path: alpha WebM support is unreliable in Safari, which needs a separate HEVC-with-alpha MP4, so it
-means maintaining two encodes and testing two codepaths. Worth revisiting if the character animation
-grows long enough that an atlas becomes impractical — a long cutscene-style sequence is the case
-where video wins.
+**WebM with alpha (VP9), with an HEVC-with-alpha MP4 for Safari.** Rejected: two encodes and two
+codepaths, and the Safari half can only be encoded on a Mac. The stacked H.264 gets the same small,
+hardware-decoded, loopable file in one encode that every browser plays.
+
+**Packed atlas.** Shipped first and replaced on 2026-12-06 — see above. Right for a compact idle
+loop, wrong for anything that moves across the room.
 
 **Keeping the loose PNG sequence.** Rejected. It is the original bug, and it was responsible for the
 old repository's `.git` reaching 100 MB.
@@ -135,7 +149,7 @@ old repository's `.git` reaching 100 MB.
 | Object glow textures | WebP | ≤ 80 KB per object — they are blurred, so they compress hard |
 | Content images (blog, projects, art) | WebP, palette PNG fallback | ≤ 250 KB each, three fetched up front |
 | Video pieces (`art/pieces/<slug>.mp4`) | MP4, H.264 | ≤ 6 MB each — **see the exception below** |
-| Character atlas | PNG + JSON manifest | ≤ 1.5 MB total |
+| Character video | MP4, H.264, stacked alpha | ≤ 1.5 MB — currently 548 KB |
 | Total initial scene payload | — | ≤ 4 MB |
 
 Only the three post images the carousel shows count against that total; the rest load with the panel
@@ -179,8 +193,8 @@ For scale: the old site shipped 34 MB of character frames alone, plus a 4.4 MB i
 1.9 MB room image.
 
 **Loose frame sequences are a fine input and never a committed artifact.** Drop them in
-`art/character/sequence/` — that folder is gitignored. `npm run art` packs them and only the atlas
-under `public/scene/` enters the repository, so a clean clone still builds and runs the site. If the
+`art/character/sequence/` — that folder is gitignored. `npm run art` encodes them and only the MP4
+under `public/scene/character/` enters the repository, so a clean clone still builds and runs the site. If the
 source frames need versioning, that is a job for Git LFS or a separate art repository, not for this
 one's history. See `art/character/README.md` for the accepted input formats.
 

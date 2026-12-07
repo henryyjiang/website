@@ -26,6 +26,10 @@ const config = [
       '.next/**',
       'node_modules/**',
       'out/**',
+      // Claude Code's worktrees: whole checkouts with their own node_modules.
+      '.claude/**',
+      // The `._name` metadata a Mac writes beside every file on a non-Mac disk.
+      '**/._*',
       // The previous vanilla site, kept on disk as reference only. Henry decides
       // when it goes; until then it is not ours to lint.
       'assets/**',
