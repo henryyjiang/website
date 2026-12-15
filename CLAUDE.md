@@ -11,7 +11,7 @@ Do not port the old `main.js` / `style.css` approach — see `docs/ANIMATION.md`
 
 | Concern | Choice | Version at setup |
 | --- | --- | --- |
-| Framework | Next.js (App Router) | 16.4.2 |
+| Framework | Next.js (App Router) | 16.4.2 — now 16.5.2, for security advisories (2026-12-15) |
 | UI | React | 19.3.1 |
 | Scene rendering | Pixi.js (WebGL 2D) | 8.22.0 |
 | React↔Pixi bridge | `@pixi/react` | 8.0.5 |
